@@ -28,6 +28,7 @@ PRUEBAS = [
 
 UMBRAL_LOWE = 0.75
 UMBRAL_GEOMETRICO = 3.0
+UMBRAL_RANSAC = 3.0
 
 
 def cargar_imagen(ruta):
@@ -65,7 +66,11 @@ def crear_transformacion(imagen, angulo, escala):
     return matriz
 
 
-def emparejar(descriptores_originales, descriptores_prueba, algoritmo):
+def emparejar(
+    descriptores_originales,
+    descriptores_prueba,
+    algoritmo
+):
     if algoritmo == "SIFT":
         norma = cv2.NORM_L2
     else:
@@ -89,6 +94,51 @@ def emparejar(descriptores_originales, descriptores_prueba, algoritmo):
                 buenas.append(m)
 
     return buenas
+
+
+def aplicar_ransac(
+    keypoints_originales,
+    keypoints_prueba,
+    coincidencias
+):
+    """
+    Estima una transformación geométrica mediante RANSAC.
+    Devuelve las coincidencias consideradas inliers.
+    """
+
+    if len(coincidencias) < 3:
+        return [], None
+
+    puntos_originales = np.float32([
+        keypoints_originales[m.queryIdx].pt
+        for m in coincidencias
+    ]).reshape(-1, 1, 2)
+
+    puntos_prueba = np.float32([
+        keypoints_prueba[m.trainIdx].pt
+        for m in coincidencias
+    ]).reshape(-1, 1, 2)
+
+    matriz_estimada, mascara = cv2.estimateAffinePartial2D(
+        puntos_originales,
+        puntos_prueba,
+        method=cv2.RANSAC,
+        ransacReprojThreshold=UMBRAL_RANSAC,
+        maxIters=2000,
+        confidence=0.99,
+        refineIters=10
+    )
+
+    if mascara is None:
+        return [], matriz_estimada
+
+    coincidencias_ransac = [
+        coincidencias[i]
+        for i in range(len(coincidencias))
+        if mascara[i][0] == 1
+    ]
+
+    return coincidencias_ransac, matriz_estimada
 
 
 def evaluar_geometria(
@@ -132,7 +182,8 @@ def guardar_visualizacion(
     keypoints_prueba,
     coincidencias,
     algoritmo,
-    nombre_prueba
+    nombre_prueba,
+    tipo
 ):
     visualizacion = cv2.drawMatches(
         original,
@@ -145,7 +196,7 @@ def guardar_visualizacion(
     )
 
     nombre = (
-        f"coincidencias_{algoritmo.lower()}_"
+        f"coincidencias_{tipo}_{algoritmo.lower()}_"
         f"{Path(nombre_prueba).stem}.png"
     )
 
@@ -157,6 +208,7 @@ def guardar_visualizacion(
 
 
 def evaluar_prueba(original, prueba_info, algoritmo):
+
     prueba = cargar_imagen(
         DIR_PRUEBAS / prueba_info["archivo"]
     )
@@ -174,44 +226,95 @@ def evaluar_prueba(original, prueba_info, algoritmo):
             f"No se encontraron descriptores suficientes: {algoritmo}"
         )
 
+    # 1. Emparejamiento mediante Lowe
     inicio = time.perf_counter()
 
-    coincidencias = emparejar(
+    coincidencias_lowe = emparejar(
         desc_original,
         desc_prueba,
         algoritmo
     )
 
-    tiempo_ms = (time.perf_counter() - inicio) * 1000
+    tiempo_lowe = (
+        time.perf_counter() - inicio
+    ) * 1000
 
-    matriz = crear_transformacion(
+    # 2. Filtrado geométrico mediante RANSAC
+    inicio = time.perf_counter()
+
+    coincidencias_ransac, matriz_ransac = aplicar_ransac(
+        kp_original,
+        kp_prueba,
+        coincidencias_lowe
+    )
+
+    tiempo_ransac = (
+        time.perf_counter() - inicio
+    ) * 1000
+
+    # 3. Transformación original conocida
+    matriz_real = crear_transformacion(
         original,
         prueba_info["angulo"],
         prueba_info["escala"]
     )
 
-    correctas = evaluar_geometria(
+    # 4. Evaluación de Lowe contra la transformación conocida
+    correctas_lowe = evaluar_geometria(
         kp_original,
         kp_prueba,
-        coincidencias,
-        matriz
+        coincidencias_lowe,
+        matriz_real
     )
 
-    total = len(coincidencias)
-
-    precision = (
-        correctas / total * 100
-        if total > 0 else 0
+    # 5. Evaluación de RANSAC contra la transformación conocida
+    correctas_ransac = evaluar_geometria(
+        kp_original,
+        kp_prueba,
+        coincidencias_ransac,
+        matriz_real
     )
 
-    ruta_visual = guardar_visualizacion(
+    total_lowe = len(coincidencias_lowe)
+    total_ransac = len(coincidencias_ransac)
+
+    precision_lowe = (
+        correctas_lowe / total_lowe * 100
+        if total_lowe > 0 else 0
+    )
+
+    precision_ransac = (
+        correctas_ransac / total_ransac * 100
+        if total_ransac > 0 else 0
+    )
+
+    porcentaje_inliers = (
+        total_ransac / total_lowe * 100
+        if total_lowe > 0 else 0
+    )
+
+    # 6. Guardar visualización de Lowe
+    ruta_lowe = guardar_visualizacion(
         original,
         prueba,
         kp_original,
         kp_prueba,
-        coincidencias,
+        coincidencias_lowe,
         algoritmo,
-        prueba_info["archivo"]
+        prueba_info["archivo"],
+        "lowe"
+    )
+
+    # 7. Guardar visualización de RANSAC
+    ruta_ransac = guardar_visualizacion(
+        original,
+        prueba,
+        kp_original,
+        kp_prueba,
+        coincidencias_ransac,
+        algoritmo,
+        prueba_info["archivo"],
+        "ransac"
     )
 
     resultado = {
@@ -219,17 +322,24 @@ def evaluar_prueba(original, prueba_info, algoritmo):
         "algoritmo": algoritmo,
         "keypoints_original": len(kp_original),
         "keypoints_prueba": len(kp_prueba),
-        "coincidencias_lowe": total,
-        "coincidencias_correctas": correctas,
-        "precision_geometrica_pct": round(precision, 2),
-        "tiempo_emparejamiento_ms": round(tiempo_ms, 4),
-        "visualizacion": ruta_visual.name
+        "coincidencias_lowe": total_lowe,
+        "correctas_lowe": correctas_lowe,
+        "precision_lowe_pct": round(precision_lowe, 2),
+        "coincidencias_ransac": total_ransac,
+        "correctas_ransac": correctas_ransac,
+        "precision_ransac_pct": round(precision_ransac, 2),
+        "inliers_ransac_pct": round(porcentaje_inliers, 2),
+        "tiempo_lowe_ms": round(tiempo_lowe, 4),
+        "tiempo_ransac_ms": round(tiempo_ransac, 4),
+        "visualizacion_lowe": ruta_lowe.name,
+        "visualizacion_ransac": ruta_ransac.name
     }
 
     return resultado
 
 
 def main():
+
     DIR_RESULTADOS.mkdir(parents=True, exist_ok=True)
 
     original = cargar_imagen(
@@ -239,11 +349,13 @@ def main():
     resultados = []
 
     for prueba in PRUEBAS:
-        print("\n" + "=" * 60)
+
+        print("\n" + "=" * 65)
         print(f"PRUEBA: {prueba['archivo']}")
-        print("=" * 60)
+        print("=" * 65)
 
         for algoritmo in ["SIFT", "ORB"]:
+
             resultado = evaluar_prueba(
                 original,
                 prueba,
@@ -255,21 +367,48 @@ def main():
             print(f"\nAlgoritmo: {algoritmo}")
             print(f"Keypoints originales: {resultado['keypoints_original']}")
             print(f"Keypoints prueba: {resultado['keypoints_prueba']}")
-            print(f"Coincidencias Lowe: {resultado['coincidencias_lowe']}")
-            print(f"Correctas geométricamente: {resultado['coincidencias_correctas']}")
-            print(f"Precisión geométrica: {resultado['precision_geometrica_pct']}%")
-            print(f"Tiempo: {resultado['tiempo_emparejamiento_ms']} ms")
-            print(f"Visualización: {resultado['visualizacion']}")
+
+            print("\n--- FILTRO DE LOWE ---")
+            print(f"Coincidencias: {resultado['coincidencias_lowe']}")
+            print(f"Correctas: {resultado['correctas_lowe']}")
+            print(f"Precisión geométrica: {resultado['precision_lowe_pct']}%")
+            print(f"Tiempo: {resultado['tiempo_lowe_ms']} ms")
+
+            print("\n--- RANSAC ---")
+            print(f"Inliers: {resultado['coincidencias_ransac']}")
+            print(f"Correctas: {resultado['correctas_ransac']}")
+            print(f"Precisión geométrica: {resultado['precision_ransac_pct']}%")
+            print(f"Porcentaje de inliers: {resultado['inliers_ransac_pct']}%")
+            print(f"Tiempo: {resultado['tiempo_ransac_ms']} ms")
+
+            print("\nVisualizaciones:")
+            print(resultado["visualizacion_lowe"])
+            print(resultado["visualizacion_ransac"])
 
     tabla = pd.DataFrame(resultados)
 
-    ruta_csv = DIR_RESULTADOS / "evaluacion_emparejamiento.csv"
+    ruta_csv = (
+        DIR_RESULTADOS / "evaluacion_emparejamiento_ransac.csv"
+    )
+
     tabla.to_csv(ruta_csv, index=False)
 
-    print("\n" + "=" * 60)
+    print("\n" + "=" * 65)
     print("COMPARACIÓN FINAL")
-    print("=" * 60)
-    print(tabla.to_string(index=False))
+    print("=" * 65)
+
+    columnas = [
+        "prueba",
+        "algoritmo",
+        "coincidencias_lowe",
+        "precision_lowe_pct",
+        "coincidencias_ransac",
+        "precision_ransac_pct",
+        "tiempo_lowe_ms",
+        "tiempo_ransac_ms"
+    ]
+
+    print(tabla[columnas].to_string(index=False))
 
     print(f"\nResultados guardados en: {ruta_csv}")
 
