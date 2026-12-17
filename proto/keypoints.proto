@@ -1,0 +1,26 @@
+syntax = "proto3";
+
+package iot_medico;
+
+// Coordenadas de un punto clave.
+message PuntoClave {
+    float x = 1;
+    float y = 2;
+    float escala = 3;
+    float angulo = 4;
+    float respuesta = 5;
+    int32 octava = 6;
+}
+
+// Información de los puntos y sus descriptores.
+message DatosCaracteristicas {
+    string identificador_imagen = 1;
+    string algoritmo = 2;
+    int32 dimension_descriptor = 3;
+    repeated PuntoClave puntos = 4;
+
+    // Bytes compactos de los descriptores.
+    bytes descriptores = 5;
+
+    int32 cantidad_keypoints = 6;
+}
